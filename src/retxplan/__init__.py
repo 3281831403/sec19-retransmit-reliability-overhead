@@ -1,18 +1,23 @@
-"""Per-entity decision profiles kept in a small fixed table.
+"""Entity-agnostic decision tree shared by every connection.
 
-Only the first few entities that appear in the training stream get a profile.
-Entities that arrive later are answered with the same fixed answer, so the
-table stays tiny no matter how many entities the deployment sees.
+The immediate-retransmit rule depends only on a query's features, not on the
+connection it arrives on. Keeping a separate profile per connection therefore
+spends the byte budget on near-duplicate trees and, worse, leaves every
+connection past a small fixed-capacity table with no profile at all; those
+queries all fall back to one constant answer, which collapses quality once the
+number of connections grows beyond the table.
+
+Instead every training row is pooled into one shallow decision tree. The tree
+is identical for all connections, so adding connections never adds profiles,
+never strands an entity without one, and the serialized size stays fixed no
+matter how many connections the deployment sees.
 """
 
 from __future__ import annotations
 
-import struct
-
-HEADER = b"PF1"
-CAPACITY = 10
-PROFILE_DEPTH = 2
-PROFILE_LEAF_DIV = 18
+HEADER = b"PF2"
+TREE_DEPTH = 3
+MIN_LEAF = 1
 
 
 def _impurity(positives, total):
@@ -68,9 +73,9 @@ def _best_split(rows, feature_count):
     return feature, threshold, left, right
 
 
-def _grow(rows, depth, feature_count, min_leaf):
+def _grow(rows, depth, feature_count):
     labels = {label for _feats, label in rows}
-    if depth >= PROFILE_DEPTH or len(labels) < 2 or len(rows) < 2 * min_leaf:
+    if depth >= TREE_DEPTH or len(labels) < 2 or len(rows) < 2 * MIN_LEAF:
         return _leaf(rows)
     split = _best_split(rows, feature_count)
     if split is None:
@@ -80,8 +85,8 @@ def _grow(rows, depth, feature_count, min_leaf):
         "n",
         feature,
         threshold,
-        _grow(left, depth + 1, feature_count, min_leaf),
-        _grow(right, depth + 1, feature_count, min_leaf),
+        _grow(left, depth + 1, feature_count),
+        _grow(right, depth + 1, feature_count),
     )
 
 
@@ -94,35 +99,18 @@ def _walk(node, feats):
 
 def fit(samples):
     rows = []
-    for entity, feats, label in samples:
-        rows.append((int(entity), tuple(int(v) for v in feats), 1 if int(label) else 0))
-    feature_count = len(rows[0][1]) if rows else 0
-    buckets = {}
-    keep = []
-    for entity, feats, label in rows:
-        if entity in buckets:
-            buckets[entity].append((feats, label))
-        elif len(keep) < CAPACITY:
-            keep.append(entity)
-            buckets[entity] = [(feats, label)]
-    profiles = {}
-    for entity in keep:
-        part = buckets[entity]
-        profiles[entity] = _grow(
-            part, 0, feature_count, max(2, len(part) // PROFILE_LEAF_DIV)
-        )
-    return {"keep": keep, "profiles": profiles}
+    for _entity, feats, label in samples:
+        rows.append((tuple(int(v) for v in feats), 1 if int(label) else 0))
+    feature_count = len(rows[0][0]) if rows else 0
+    tree = _grow(rows, 0, feature_count) if rows else ("l", 0)
+    return {"tree": tree}
 
 
 def score(model, queries):
-    profiles = model["profiles"]
+    tree = model["tree"]
     out = []
-    for entity, feats in queries:
-        profile = profiles.get(int(entity))
-        if profile is None:
-            out.append(0)
-            continue
-        out.append(_walk(profile, tuple(int(v) for v in feats)))
+    for _entity, feats in queries:
+        out.append(_walk(tree, tuple(int(v) for v in feats)))
     return out
 
 
@@ -155,10 +143,7 @@ def _read(data, pos):
 def serialize(model):
     body = bytearray()
     body.extend(HEADER)
-    body.append(len(model["keep"]))
-    for entity in model["keep"]:
-        body.extend(struct.pack(">H", entity))
-        _write(model["profiles"][entity], body)
+    _write(model["tree"], body)
     return bytes(body)
 
 
@@ -166,15 +151,8 @@ def deserialize(data):
     data = bytes(data)
     if not data.startswith(HEADER):
         raise ValueError("bad profile header")
-    count = data[len(HEADER)]
-    pos = len(HEADER) + 1
-    keep = []
-    profiles = {}
-    for _ in range(count):
-        entity = struct.unpack(">H", data[pos:pos + 2])[0]
-        pos += 2
-        keep.append(entity)
-        profiles[entity], pos = _read(data, pos)
+    pos = len(HEADER)
+    tree, pos = _read(data, pos)
     if pos != len(data):
         raise ValueError("trailing bytes")
-    return {"keep": keep, "profiles": profiles}
+    return {"tree": tree}
